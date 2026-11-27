@@ -22,7 +22,9 @@ TIMEFRAMES = {"1m": "1", "5m": "5", "15m": "15", "30m": "30", "1H": "60", "4H": 
 # use Watchlist > Add any TradingView symbol with the exact symbol.
 DEFAULT_WATCHLIST = [
     ("IG:NASDAQ", "US Tech 100 Cash (IG)"),
-    ("IG:SPX", "US 500 / S&P 500 (IG)"),
+    ("IG:SPTRD", "US 500 Cash (IG)"),
+    ("IG:DAX", "Germany Cash 40 (IG)"),
+    ("IG:SPOTGOLD", "SPOT GOLD (IG)"),
 ]
 FOREX_MAJORS = [
     ("OANDA:EURUSD", "EUR/USD"),
