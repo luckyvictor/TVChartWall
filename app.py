@@ -1,8 +1,8 @@
 """TV Wall - several live TradingView charts stacked in one scrolling page.
 
 Uses TradingView's free embeddable Advanced Chart widget, so there is no data feed,
-API key or password involved. Watchlist and timeframe live in the page URL, so
-bookmark / "Add to Home screen" AFTER you have set them up.
+API key or password involved. Pages, watchlists, timeframe and chart height live in the
+page URL, so bookmark / "Add to Home screen" AFTER you have set things up.
 
 Run:  streamlit run app.py
 """
@@ -18,14 +18,23 @@ TIMEFRAMES = {"1m": "1", "5m": "5", "15m": "15", "30m": "30", "1H": "60", "4H": 
 
 # TradingView symbol -> display name.
 # IG:NASDAQ was confirmed as "US Tech 100 Cash" on TradingView.
-# IG:SPX is a best guess for the S&P 500 and is NOT verified: if the chart shows an error,
-# search "IG US 500" inside the chart (symbol box, top left) or edit it in the Watchlist menu.
+# IG:SPX is a best guess for the S&P 500 (NOT verified): if the chart shows an error,
+# use Watchlist > Add any TradingView symbol with the exact symbol.
 DEFAULT_WATCHLIST = [
     ("IG:NASDAQ", "US Tech 100 Cash (IG)"),
     ("IG:SPX", "US 500 / S&P 500 (IG)"),
 ]
-# same instruments from other feeds the widget usually allows - handy if the IG feed is blocked
-PRESETS = [
+FOREX_MAJORS = [
+    ("OANDA:EURUSD", "EUR/USD"),
+    ("OANDA:GBPUSD", "GBP/USD"),
+    ("OANDA:USDJPY", "USD/JPY"),
+    ("OANDA:USDCHF", "USD/CHF"),
+    ("OANDA:AUDUSD", "AUD/USD"),
+    ("OANDA:USDCAD", "USD/CAD"),
+    ("OANDA:NZDUSD", "NZD/USD"),
+]
+# quick-add buttons: same instruments from other feeds the widget usually allows
+INDEX_PRESETS = [
     ("OANDA:NAS100USD", "US Tech 100 (OANDA)"),
     ("OANDA:SPX500USD", "US 500 (OANDA)"),
     ("CAPITALCOM:US100", "US Tech 100 (Capital.com)"),
@@ -35,6 +44,23 @@ PRESETS = [
     ("OANDA:UK100GBP", "FTSE 100 (OANDA)"),
     ("OANDA:US30USD", "Wall Street (OANDA)"),
 ]
+FOREX_EXTRAS = [
+    ("OANDA:EURGBP", "EUR/GBP"),
+    ("OANDA:EURJPY", "EUR/JPY"),
+    ("OANDA:GBPJPY", "GBP/JPY"),
+    ("OANDA:AUDJPY", "AUD/JPY"),
+    ("OANDA:XAUUSD", "Spot Gold (OANDA)"),
+]
+
+# page name -> URL parameter, default list, quick-add list
+PAGES = {
+    "Watchlist": {"param": "s", "default": DEFAULT_WATCHLIST, "presets": INDEX_PRESETS},
+    "Forex": {"param": "f", "default": FOREX_MAJORS, "presets": FOREX_EXTRAS},
+}
+NAMES = dict(DEFAULT_WATCHLIST + FOREX_MAJORS + INDEX_PRESETS + FOREX_EXTRAS)
+
+HEIGHTS = [420, 630, 840, 1050, 1260, 1500]
+DEFAULT_HEIGHT = 1260  # 3 x the old default of 420
 MAX_CHARTS = 12
 SYMBOL_OK = re.compile(r"^[A-Z0-9_.!&:\-]{1,40}$")  # symbols come from the URL, so keep them inert
 
@@ -56,34 +82,43 @@ iframe {border: 0; border-radius: 6px;}
 
 
 # ------------------------------------------------------------------ state (kept in the URL)
-def read_state() -> tuple[list[tuple[str, str]], str]:
+def read_state():
     qp = st.query_params
+    page = qp.get("p", "Watchlist")
+    if page not in PAGES:
+        page = "Watchlist"
     tf = qp.get("tf", "15m")
     if tf not in TIMEFRAMES:
         tf = "15m"
-    raw = qp.get("s", "")
-    names = dict(DEFAULT_WATCHLIST + PRESETS)
-    wl = []
-    for sym in [x.strip().upper() for x in raw.split(",") if x.strip()]:
-        if SYMBOL_OK.match(sym):
-            wl.append((sym, names.get(sym, sym)))
-    return (wl or list(DEFAULT_WATCHLIST)), tf
+    raw = qp.get(PAGES[page]["param"])
+    if raw is None:  # never customised -> defaults. (An empty value means the user cleared the list.)
+        wl = list(PAGES[page]["default"])
+    else:
+        wl = []
+        for sym in [x.strip().upper() for x in raw.split(",") if x.strip()]:
+            if SYMBOL_OK.match(sym) and sym not in {s for s, _ in wl}:
+                wl.append((sym, NAMES.get(sym, sym)))
+    try:
+        height = int(qp.get("h", DEFAULT_HEIGHT))
+    except ValueError:
+        height = DEFAULT_HEIGHT
+    return page, wl, tf, max(200, min(height, 2000))
 
 
-def write_state(wl: list[tuple[str, str]], tf: str) -> None:
-    st.query_params["s"] = ",".join(s for s, _ in wl)
+def write_state(wl, tf):
+    st.query_params[PAGES[page]["param"]] = ",".join(s for s, _ in wl)
     st.query_params["tf"] = tf
+    st.query_params["p"] = page
 
 
-watchlist, tf = read_state()
-height = int(st.query_params.get("h", 420))
+page, watchlist, tf, height = read_state()
 
 
 # ------------------------------------------------------------------ dialogs
 @st.dialog("Watchlist")
 def watchlist_dialog():
     wl = list(watchlist)
-    st.caption(f"{len(wl)} of {MAX_CHARTS} charts. They appear in this order.")
+    st.caption(f"Editing the **{page}** page: {len(wl)} of {MAX_CHARTS} charts, shown in this order.")
     for i, (sym, name) in enumerate(wl):
         c1, c2, c3, c4 = st.columns([6, 1, 1, 1], vertical_alignment="center")
         c1.write(f"{name}  \n`{sym}`")
@@ -100,22 +135,26 @@ def watchlist_dialog():
             st.rerun()
 
     st.divider()
-    sym = st.text_input("Add any TradingView symbol", placeholder="e.g. IG:NASDAQ or OANDA:XAUUSD")
-    sym = sym.strip().upper()
+    sym = st.text_input("Add any TradingView symbol", placeholder="e.g. IG:NASDAQ or OANDA:XAUUSD").strip().upper()
     if sym and not SYMBOL_OK.match(sym):
         st.caption("Symbol can only contain letters, numbers and . : _ - ! &")
     if st.button("＋ Add symbol", disabled=not SYMBOL_OK.match(sym) or len(wl) >= MAX_CHARTS):
-        write_state(wl + [(sym, sym)], tf)
+        write_state(wl + [(sym, NAMES.get(sym, sym))], tf)
         st.rerun()
 
-    st.caption("Quick add (other feeds, in case an IG symbol will not load):")
     have = {s for s, _ in wl}
-    for j, (s, n) in enumerate(PRESETS):
-        if s in have:
-            continue
-        if st.button(f"＋ {n}", key=f"pre{j}", width="stretch", disabled=len(wl) >= MAX_CHARTS):
-            write_state(wl + [(s, n)], tf)
-            st.rerun()
+    options = [(s, n) for s, n in PAGES[page]["presets"] if s not in have]
+    if options:
+        st.caption("Quick add:")
+        for j, (s, n) in enumerate(options):
+            if st.button(f"＋ {n}", key=f"pre{j}", width="stretch", disabled=len(wl) >= MAX_CHARTS):
+                write_state(wl + [(s, n)], tf)
+                st.rerun()
+
+    st.divider()
+    if st.button(f"Reset the {page} page to its default list", width="stretch"):
+        write_state(list(PAGES[page]["default"]), tf)
+        st.rerun()
 
 
 @st.dialog("Timeframe")
@@ -127,8 +166,7 @@ def timeframe_dialog():
             if col.button(lab, key=f"tf{lab}", width="stretch", type="primary" if lab == tf else "secondary"):
                 write_state(watchlist, lab)
                 st.rerun()
-    h = st.select_slider("Chart height (px)", options=[300, 360, 420, 500, 600], value=min(
-        [300, 360, 420, 500, 600], key=lambda v: abs(v - height)))
+    h = st.select_slider("Chart height (px)", options=HEIGHTS, value=min(HEIGHTS, key=lambda v: abs(v - height)))
     if h != height:
         st.query_params["h"] = str(h)
         st.rerun()
@@ -136,6 +174,12 @@ def timeframe_dialog():
 
 # ------------------------------------------------------------------ banner
 with st.container(key="banner"):
+    choice = st.segmented_control(
+        "Page", list(PAGES), default=page, selection_mode="single", label_visibility="collapsed", width="stretch"
+    )
+    if choice and choice != page:
+        st.query_params["p"] = choice
+        st.rerun()
     c1, c2 = st.columns(2)
     if c1.button("☰  Watchlist", width="stretch"):
         watchlist_dialog()
@@ -146,7 +190,9 @@ with st.container(key="banner"):
 # ------------------------------------------------------------------ charts
 def tv_widget(symbol: str, interval: str, h: int) -> str:
     cfg = {
-        "autosize": True,
+        "autosize": False,  # explicit size: the widget was ignoring the container height before
+        "width": "100%",
+        "height": str(h),
         "symbol": symbol,
         "interval": interval,
         "timezone": "Europe/London",
@@ -155,10 +201,10 @@ def tv_widget(symbol: str, interval: str, h: int) -> str:
         "locale": "en",
         "backgroundColor": "#0e1117",
         "gridColor": "rgba(255,255,255,0.06)",
-        "allow_symbol_change": True,
+        "allow_symbol_change": False,
         "hide_top_toolbar": True,
         "hide_side_toolbar": True,
-        "hide_legend": False,
+        "hide_legend": True,  # the instrument name is already shown above each chart
         "hide_volume": True,
         "withdateranges": False,
         "save_image": False,
@@ -167,19 +213,28 @@ def tv_widget(symbol: str, interval: str, h: int) -> str:
         "hotlist": False,
         "support_host": "https://www.tradingview.com",
     }
-    return f"""
-<html><body style="margin:0;background:#0e1117">
-<div class="tradingview-widget-container" style="height:{h}px;width:100%">
-  <div class="tradingview-widget-container__widget" style="height:100%;width:100%"></div>
+    payload = json.dumps(cfg).replace("<", "\\u003c")
+    # DOCTYPE + 100% sizing: without a doctype the iframe renders in quirks mode and percentage heights break
+    return f"""<!DOCTYPE html>
+<html><head><meta charset="utf-8">
+<style>
+  html, body {{ margin:0; padding:0; height:100%; background:#0e1117; overflow:hidden; }}
+  .tradingview-widget-container, .tradingview-widget-container__widget {{ height:{h}px; width:100%; }}
+  .tradingview-widget-container iframe {{ height:{h}px !important; width:100% !important; }}
+</style></head>
+<body>
+<div class="tradingview-widget-container">
+  <div class="tradingview-widget-container__widget"></div>
   <script type="text/javascript"
     src="https://s3.tradingview.com/external-embedding/embed-widget-advanced-chart.js" async>
-  {json.dumps(cfg).replace('<', '\\u003c')}
+  {payload}
   </script>
-</div></body></html>"""
+</div>
+</body></html>"""
 
 
 if not watchlist:
-    st.info("Your watchlist is empty. Tap **Watchlist** above to add charts.")
+    st.info(f"The {page} page is empty. Tap **Watchlist** above to add charts.")
 for sym, name in watchlist:
     st.markdown(f'<div class="cw-label">{name}</div>', unsafe_allow_html=True)
     st.iframe(tv_widget(sym, TIMEFRAMES[tf], height), height=height)
