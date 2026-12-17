@@ -1,15 +1,35 @@
-"""TV Wall - several live TradingView charts stacked in one scrolling page.
+"""TV Wall - several live TradingView charts stacked in one scrolling page, plus an EMA screener.
 
-Uses TradingView's free embeddable Advanced Chart widget, so there is no data feed,
-API key or password involved. Pages, watchlists, timeframe and chart height live in the
-page URL, so bookmark / "Add to Home screen" AFTER you have set things up.
+Pages
+  Watchlist / Forex : TradingView charts (free embeddable Advanced Chart widget, no API key).
+  Screener          : scans a US large-cap list (yfinance data) for EMA10 above EMA90 on 15m or 1H,
+                      shows a summary table, then a wall of TradingView charts for the matches.
+
+Pages, watchlists, timeframe and chart height live in the page URL, so bookmark /
+"Add to Home screen" AFTER you have set things up.
+
+Stock lists are read from  data/stocks_min_cap_{100b,50b,25b}.json  in your GitHub repo.
+Optional Streamlit secrets (.streamlit/secrets.toml or the Cloud "Secrets" box):
+    GITHUB_REPO   = "yourname/yourrepo"
+    GITHUB_TOKEN  = "ghp_..."        # only needed for a private repo
+    GITHUB_BRANCH = "main"           # optional, default "main"
+If no repo is configured (or GitHub is unreachable) the app falls back to the copy of the
+data/ folder that sits next to app.py.
+
+requirements.txt:  streamlit, yfinance, pandas, requests
 
 Run:  streamlit run app.py
 """
+import html
 import json
+import os
 import re
+from datetime import datetime
 
+import pandas as pd
+import requests
 import streamlit as st
+import yfinance as yf
 
 st.set_page_config(page_title="TV Wall", page_icon="🕯️", layout="centered", initial_sidebar_state="collapsed")
 
@@ -54,11 +74,13 @@ FOREX_EXTRAS = [
     ("OANDA:XAUUSD", "Spot Gold (OANDA)"),
 ]
 
-# page name -> URL parameter, default list, quick-add list
+# chart page name -> URL parameter, default list, quick-add list
 PAGES = {
     "Watchlist": {"param": "s", "default": DEFAULT_WATCHLIST, "presets": INDEX_PRESETS},
     "Forex": {"param": "f", "default": FOREX_MAJORS, "presets": FOREX_EXTRAS},
 }
+SCREENER = "Screener"
+ALL_PAGES = list(PAGES) + [SCREENER]
 NAMES = dict(DEFAULT_WATCHLIST + FOREX_MAJORS + INDEX_PRESETS + FOREX_EXTRAS)
 
 HEIGHTS = [300, 360, 420, 500, 630, 840, 1050, 1260]  # used by "Fixed" size mode
@@ -69,6 +91,27 @@ BANNER_PX = 104  # sticky banner height, reserved when fitting charts to the scr
 CHART_OVERHEAD_PX = 46  # label + gap that sit with every chart
 MAX_CHARTS = 12
 SYMBOL_OK = re.compile(r"^[A-Z0-9_.!&:\-]{1,40}$")  # symbols come from the URL, so keep them inert
+
+# ------------------------------------------------------------------ screener configuration
+GITHUB_DATA_DIR = "data"
+LISTS = {
+    "100b": {"label": "≥ $100B", "file": "stocks_min_cap_100b.json"},
+    "50b": {"label": "≥ $50B", "file": "stocks_min_cap_50b.json"},
+    "25b": {"label": "≥ $25B", "file": "stocks_min_cap_25b.json"},
+}
+DEFAULT_LIST = "100b"
+# label -> (yfinance interval, yfinance period, minutes per bar, TradingView interval)
+# periods are long enough to warm up an EMA90 and stay inside yfinance's intraday limits
+SCAN_TFS = {
+    "15min": {"yf_interval": "15m", "period": "1mo", "minutes": 15, "tv": "15"},
+    "1H": {"yf_interval": "60m", "period": "3mo", "minutes": 60, "tv": "60"},
+}
+DEFAULT_SCAN_TF = "15min"
+MIN_BARS = 120  # EMA90 needs a warm-up
+BATCH_SIZE = 50
+MAX_SCREENER_CHARTS = 50
+TV_EXCHANGE = {"NASDAQ": "NASDAQ", "NYSE": "NYSE", "NYSE American": "AMEX", "AMEX": "AMEX", "NYSE ARCA": "AMEX"}
+SCAN_MODES = {"trend": "EMA10 above EMA90", "cross": "Fresh cross up"}
 
 st.markdown(
     """
@@ -91,19 +134,20 @@ iframe {border: 0; border-radius: 6px;}
 def read_state():
     qp = st.query_params
     page = qp.get("p", "Watchlist")
-    if page not in PAGES:
+    if page not in ALL_PAGES:
         page = "Watchlist"
     tf = qp.get("tf", "15m")
     if tf not in TIMEFRAMES:
         tf = "15m"
-    raw = qp.get(PAGES[page]["param"])
-    if raw is None:  # never customised -> defaults. (An empty value means the user cleared the list.)
-        wl = list(PAGES[page]["default"])
-    else:
-        wl = []
-        for sym in [x.strip().upper() for x in raw.split(",") if x.strip()]:
-            if SYMBOL_OK.match(sym) and sym not in {s for s, _ in wl}:
-                wl.append((sym, NAMES.get(sym, sym)))
+    wl = []
+    if page in PAGES:
+        raw = qp.get(PAGES[page]["param"])
+        if raw is None:  # never customised -> defaults. (An empty value means the user cleared the list.)
+            wl = list(PAGES[page]["default"])
+        else:
+            for sym in [x.strip().upper() for x in raw.split(",") if x.strip()]:
+                if SYMBOL_OK.match(sym) and sym not in {s for s, _ in wl}:
+                    wl.append((sym, NAMES.get(sym, sym)))
     # chart size: z = auto | 1 | 2 | 3 (charts per screen) | fixed (uses h = pixels).
     # An old shortcut URL that only has h= keeps its fixed height.
     z = qp.get("z")
@@ -173,16 +217,19 @@ def watchlist_dialog():
 
 
 @st.dialog("Timeframe & layout")
-def timeframe_dialog():
-    labels = list(TIMEFRAMES)
-    for row in range(0, len(labels), 4):
-        cols = st.columns(4)
-        for col, lab in zip(cols, labels[row : row + 4]):
-            if col.button(lab, key=f"tf{lab}", width="stretch", type="primary" if lab == tf else "secondary"):
-                write_state(watchlist, lab)
-                st.rerun()
+def timeframe_dialog(show_tf: bool = True):
+    if show_tf:
+        labels = list(TIMEFRAMES)
+        for row in range(0, len(labels), 4):
+            cols = st.columns(4)
+            for col, lab in zip(cols, labels[row : row + 4]):
+                if col.button(lab, key=f"tf{lab}", width="stretch", type="primary" if lab == tf else "secondary"):
+                    write_state(watchlist, lab)
+                    st.rerun()
+        st.divider()
+    else:
+        st.caption("On the Screener page the chart timeframe follows the scan timeframe.")
 
-    st.divider()
     cur_size = next(k for k, v in SIZE_MODES.items() if v == size_mode)
     size = st.segmented_control("Chart size", list(SIZE_MODES), default=cur_size, selection_mode="single")
     if size and size != cur_size:
@@ -213,16 +260,20 @@ def timeframe_dialog():
 # ------------------------------------------------------------------ banner
 with st.container(key="banner"):
     choice = st.segmented_control(
-        "Page", list(PAGES), default=page, selection_mode="single", label_visibility="collapsed", width="stretch"
+        "Page", ALL_PAGES, default=page, selection_mode="single", label_visibility="collapsed", width="stretch"
     )
     if choice and choice != page:
         st.query_params["p"] = choice
         st.rerun()
-    c1, c2 = st.columns(2)
-    if c1.button("☰  Watchlist", width="stretch"):
-        watchlist_dialog()
-    if c2.button(f"⏱  {tf} · Layout", width="stretch"):
-        timeframe_dialog()
+    if page == SCREENER:
+        if st.button("⚙  Layout", width="stretch"):
+            timeframe_dialog(show_tf=False)
+    else:
+        c1, c2 = st.columns(2)
+        if c1.button("☰  Watchlist", width="stretch"):
+            watchlist_dialog()
+        if c2.button(f"⏱  {tf} · Layout", width="stretch"):
+            timeframe_dialog(show_tf=True)
 
 
 # ------------------------------------------------------------------ charts
@@ -335,10 +386,271 @@ def tv_widget(symbol: str, interval: str, lock_mode: str) -> str:
 </body></html>"""
 
 
-if not watchlist:
-    st.info(f"The {page} page is empty. Tap **Watchlist** above to add charts.")
-st.markdown(fluid_css(size_mode), unsafe_allow_html=True)
-first_px = fixed_px if size_mode == "fixed" else 420  # CSS replaces this for the fluid modes
-for sym, name in watchlist:
-    st.markdown(f'<div class="cw-label">{name}</div>', unsafe_allow_html=True)
-    st.iframe(tv_widget(sym, TIMEFRAMES[tf], lock), height=first_px)
+def render_wall(items, interval_code: str):
+    """Stack one TradingView chart per (tv_symbol, label) item."""
+    st.markdown(fluid_css(size_mode), unsafe_allow_html=True)
+    first_px = fixed_px if size_mode == "fixed" else 420  # CSS replaces this for the fluid modes
+    for sym, label in items:
+        st.markdown(f'<div class="cw-label">{html.escape(label)}</div>', unsafe_allow_html=True)
+        st.iframe(tv_widget(sym, interval_code, lock), height=first_px)
+
+
+# ------------------------------------------------------------------ screener: data
+def _secret(name, default=None):
+    try:
+        val = st.secrets.get(name)
+    except Exception:
+        val = None
+    return val or os.environ.get(name) or default
+
+
+def _read_local(fname: str):
+    base = os.path.dirname(os.path.abspath(__file__))
+    for path in (os.path.join(base, GITHUB_DATA_DIR, fname), os.path.join(GITHUB_DATA_DIR, fname)):
+        if os.path.exists(path):
+            with open(path, "r", encoding="utf-8") as f:
+                return f.read()
+    return None
+
+
+def _read_github(fname: str):
+    repo = _secret("GITHUB_REPO")
+    if not repo:
+        return None
+    headers = {"Accept": "application/vnd.github.raw+json", "X-GitHub-Api-Version": "2022-11-28"}
+    token = _secret("GITHUB_TOKEN")
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    url = f"https://api.github.com/repos/{repo}/contents/{GITHUB_DATA_DIR}/{fname}"
+    try:
+        r = requests.get(url, headers=headers, params={"ref": _secret("GITHUB_BRANCH", "main")}, timeout=20)
+        if r.status_code == 200:
+            return r.text
+    except Exception:
+        pass
+    return None
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def load_universe(fname: str):
+    """GitHub first (freshest), local copy of data/ as the fallback. Returns (DataFrame, meta, source)."""
+    for source, reader in (("GitHub", _read_github), ("local data/ folder", _read_local)):
+        text = reader(fname)
+        if not text:
+            continue
+        try:
+            payload = json.loads(text)
+            return pd.DataFrame(payload["rows"]), payload.get("meta", {}), source
+        except Exception:
+            continue
+    raise FileNotFoundError(fname)
+
+
+# ------------------------------------------------------------------ screener: scan
+def strip_forming_candle(sub: pd.DataFrame, minutes: int) -> pd.DataFrame:
+    """Drop the last bar if it has not closed yet (US cash session ends 16:00 New York)."""
+    sub = sub.dropna(subset=["Close"])
+    if sub.empty:
+        return sub
+    idx = sub.index
+    if idx.tz is None:
+        sub = sub.copy()
+        sub.index = idx.tz_localize("UTC")
+    start = sub.index[-1].tz_convert("America/New_York")
+    end = min(start + pd.Timedelta(minutes=minutes), start.normalize() + pd.Timedelta(hours=16))
+    if end > pd.Timestamp.now(tz="America/New_York"):
+        return sub.iloc[:-1]
+    return sub
+
+
+def _extract(data, ticker: str, single: bool):
+    if data is None or data.empty:
+        return None
+    if isinstance(data.columns, pd.MultiIndex):
+        return data[ticker] if ticker in data.columns.get_level_values(0) else None
+    return data if single else None
+
+
+def scan_ema(universe: pd.DataFrame, tf_label: str, progress_cb=None) -> pd.DataFrame:
+    """Compute EMA10 / EMA90 state for every ticker. Filtering happens afterwards, so the UI can switch
+    between 'trend' and 'fresh cross' without downloading again."""
+    cfg = SCAN_TFS[tf_label]
+    meta = {}
+    for _, r in universe.iterrows():
+        sym = str(r["symbol"]).strip()
+        meta[sym.replace(".", "-")] = r  # yfinance spells BRK.B as BRK-B
+    tickers = list(meta)
+    batches = [tickers[i : i + BATCH_SIZE] for i in range(0, len(tickers), BATCH_SIZE)]
+    rows, missing = [], 0
+    for bi, batch in enumerate(batches):
+        try:
+            data = yf.download(
+                tickers=" ".join(batch),
+                period=cfg["period"],
+                interval=cfg["yf_interval"],
+                group_by="ticker",
+                threads=True,
+                progress=False,
+                auto_adjust=False,
+            )
+        except Exception:
+            data = None
+        for t in batch:
+            try:
+                sub = _extract(data, t, len(batch) == 1)
+                if sub is None:
+                    missing += 1
+                    continue
+                sub = strip_forming_candle(sub, cfg["minutes"])
+                closes = sub["Close"].dropna().astype(float)
+                if len(closes) < MIN_BARS:
+                    missing += 1
+                    continue
+                ema10 = closes.ewm(span=10, adjust=False).mean()
+                ema90 = closes.ewm(span=90, adjust=False).mean()
+                diff = (ema10 - ema90).to_numpy()
+                n = len(diff)
+                above = bool(diff[-1] > 0)
+                k = 0  # consecutive closed bars with EMA10 above EMA90, counting back from the latest
+                if above:
+                    for v in diff[::-1]:
+                        if v > 0:
+                            k += 1
+                        else:
+                            break
+                crossed_in_data = above and k < n
+                cross_time = None
+                if crossed_in_data:
+                    cross_time = closes.index[n - k].tz_convert("Europe/London").strftime("%d %b %H:%M")
+                m = meta[t]
+                rows.append({
+                    "symbol": str(m["symbol"]).strip(),
+                    "name": m.get("name", ""),
+                    "exchange": m.get("exchange", ""),
+                    "mcap_b": float(m.get("market_cap_b", float("nan"))),
+                    "close": round(float(closes.iloc[-1]), 2),
+                    "ema10": round(float(ema10.iloc[-1]), 2),
+                    "ema90": round(float(ema90.iloc[-1]), 2),
+                    "spread_pct": round(float((ema10.iloc[-1] - ema90.iloc[-1]) / ema90.iloc[-1] * 100), 2),
+                    "above": above,
+                    "bars_since_cross": (k - 1) if crossed_in_data else None,
+                    "cross_time": cross_time,
+                    "last_bar": closes.index[-1].tz_convert("Europe/London").strftime("%d %b %H:%M"),
+                })
+            except Exception:
+                missing += 1
+                continue
+        if progress_cb:
+            progress_cb((bi + 1) / len(batches))
+    df = pd.DataFrame(rows)
+    df.attrs["missing"] = missing
+    return df
+
+
+# ------------------------------------------------------------------ screener: page
+def render_screener():
+    qp = st.query_params
+    list_keys = list(LISTS)
+    cur_list = qp.get("sl", DEFAULT_LIST)
+    cur_list = cur_list if cur_list in LISTS else DEFAULT_LIST
+    cur_tf = qp.get("stf", DEFAULT_SCAN_TF)
+    cur_tf = cur_tf if cur_tf in SCAN_TFS else DEFAULT_SCAN_TF
+
+    list_key = st.radio(
+        "Stock list (minimum market cap)", list_keys, index=list_keys.index(cur_list),
+        format_func=lambda k: LISTS[k]["label"], horizontal=True,
+    )
+    tf_label = st.radio("Timeframe", list(SCAN_TFS), index=list(SCAN_TFS).index(cur_tf), horizontal=True)
+    mode = st.radio("Condition", list(SCAN_MODES), format_func=SCAN_MODES.get, horizontal=True)
+    recent = 5
+    if mode == "cross":
+        recent = int(st.number_input("Crossed up within the last N closed candles", 1, 100, 5))
+    st.query_params["sl"] = list_key
+    st.query_params["stf"] = tf_label
+
+    if st.button("🔍  Run scan", type="primary", width="stretch"):
+        try:
+            universe, umeta, source = load_universe(LISTS[list_key]["file"])
+        except Exception:
+            st.error(
+                f"Could not load `{GITHUB_DATA_DIR}/{LISTS[list_key]['file']}`. Put the data folder next to app.py, "
+                "or set GITHUB_REPO (and GITHUB_TOKEN for a private repo) in the Streamlit secrets."
+            )
+            return
+        bar = st.progress(0.0, text=f"Scanning {len(universe)} stocks on {tf_label}...")
+        df = scan_ema(universe, tf_label, progress_cb=lambda p: bar.progress(p, text=f"Scanning... {int(p * 100)}%"))
+        bar.empty()
+        st.session_state["scan"] = {
+            "list": list_key, "tf": tf_label, "df": df, "n": len(universe), "source": source,
+            "built_at": umeta.get("built_at", ""), "at": datetime.now().strftime("%H:%M:%S"),
+        }
+
+    scan = st.session_state.get("scan")
+    if not scan:
+        st.caption("Pick a list and timeframe, then press **Run scan**. Data: Yahoo Finance via yfinance; "
+                   "only closed candles are used.")
+        return
+
+    if scan["list"] != list_key or scan["tf"] != tf_label:
+        st.warning(f"Showing results for {LISTS[scan['list']]['label']} on {scan['tf']}. Press Run scan to update.")
+    st.caption(
+        f"Scanned {scan['n']} stocks ({LISTS[scan['list']]['label']}, {scan['tf']}) at {scan['at']}. "
+        f"List source: {scan['source']}"
+        + (f", built {scan['built_at'][:10]}" if scan["built_at"] else "")
+        + f". No usable data for {scan['df'].attrs.get('missing', 0)}."
+    )
+
+    df = scan["df"]
+    if df.empty:
+        st.error("No data came back from Yahoo Finance. Try again in a minute.")
+        return
+    res = df[df["above"]]
+    if mode == "cross":
+        res = res[res["bars_since_cross"].notna() & (res["bars_since_cross"] < recent)]
+    res = res.sort_values(["bars_since_cross", "mcap_b"], ascending=[True, False], na_position="last")
+
+    st.subheader(f"{len(res)} matches" if len(res) != 1 else "1 match")
+    if res.empty:
+        st.info("Nothing matches right now.")
+        return
+
+    view = res.rename(columns={
+        "symbol": "Symbol", "name": "Name", "exchange": "Exchange", "mcap_b": "Mkt cap ($B)", "close": "Close",
+        "ema10": "EMA10", "ema90": "EMA90", "spread_pct": "Spread %", "bars_since_cross": "Bars since cross",
+        "cross_time": "Cross at (UK)", "last_bar": "Last bar (UK)",
+    }).drop(columns=["above"])
+    st.dataframe(
+        view, hide_index=True, width="stretch",
+        column_config={
+            "Mkt cap ($B)": st.column_config.NumberColumn(format="%.1f"),
+            "Spread %": st.column_config.NumberColumn(format="%.2f"),
+            "Bars since cross": st.column_config.NumberColumn(format="%d"),
+        },
+    )
+    st.caption("Bars since cross: 0 = EMA10 crossed above EMA90 on the latest closed candle; blank = already above "
+               "at the start of the downloaded history.")
+    st.download_button("Download CSV", view.to_csv(index=False), file_name="ema_screen.csv", mime="text/csv")
+
+    st.divider()
+    cA, cB = st.columns([1, 1], vertical_alignment="center")
+    show = cA.toggle("Show charts", value=True)
+    n_show = int(cB.number_input("Max charts", 1, MAX_SCREENER_CHARTS, min(12, MAX_SCREENER_CHARTS)))
+    if not show:
+        return
+    items = []
+    for _, r in res.head(n_show).iterrows():
+        tv_sym = r["symbol"].replace("-", ".")
+        exch = TV_EXCHANGE.get(str(r["exchange"]))
+        items.append((f"{exch}:{tv_sym}" if exch else tv_sym, f"{r['symbol']} · {r['name']}"))
+    if len(res) > n_show:
+        st.caption(f"Charts for the first {n_show} of {len(res)} matches, in table order.")
+    render_wall(items, SCAN_TFS[scan["tf"]]["tv"])  # chart timeframe follows the scan timeframe
+
+
+# ------------------------------------------------------------------ main
+if page == SCREENER:
+    render_screener()
+else:
+    if not watchlist:
+        st.info(f"The {page} page is empty. Tap **Watchlist** above to add charts.")
+    render_wall([(s, n) for s, n in watchlist], TIMEFRAMES[tf])
