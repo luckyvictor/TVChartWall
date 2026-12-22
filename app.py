@@ -4,6 +4,7 @@ Pages
   Watchlist / Forex : TradingView charts (free embeddable Advanced Chart widget, no API key).
   Screener          : scans a US large-cap list (yfinance data) for EMA10 above EMA90 on 15m or 1H,
                       shows a summary table, then a wall of TradingView charts for the matches.
+  Pin Bar           : same layout, scans closed 1H candles for pin bars (lower wick longer than the rest of the candle).
 
 Pages, watchlists, timeframe and chart height live in the page URL, so bookmark /
 "Add to Home screen" AFTER you have set things up.
@@ -80,7 +81,8 @@ PAGES = {
     "Forex": {"param": "f", "default": FOREX_MAJORS, "presets": FOREX_EXTRAS},
 }
 SCREENER = "Screener"
-ALL_PAGES = list(PAGES) + [SCREENER]
+PINBAR = "Pin Bar"
+ALL_PAGES = list(PAGES) + [SCREENER, PINBAR]
 NAMES = dict(DEFAULT_WATCHLIST + FOREX_MAJORS + INDEX_PRESETS + FOREX_EXTRAS)
 
 HEIGHTS = [300, 360, 420, 500, 630, 840, 1050, 1260]  # used by "Fixed" size mode
@@ -265,7 +267,7 @@ with st.container(key="banner"):
     if choice and choice != page:
         st.query_params["p"] = choice
         st.rerun()
-    if page == SCREENER:
+    if page in (SCREENER, PINBAR):
         if st.button("⚙  Layout", width="stretch"):
             timeframe_dialog(show_tf=False)
     else:
@@ -607,7 +609,10 @@ def render_screener():
     res = df[df["above"]]
     if mode == "cross":
         res = res[res["bars_since_cross"].notna() & (res["bars_since_cross"] < recent)]
-    res = res.sort_values(["bars_since_cross", "mcap_b"], ascending=[True, False], na_position="last")
+    # freshest cross first (0 = latest candle); stocks with no cross inside the data go last; ties by market cap.
+    # The table and the chart wall both follow this order.
+    res = res.assign(bars_since_cross=pd.to_numeric(res["bars_since_cross"], errors="coerce"))
+    res = res.sort_values(["bars_since_cross", "mcap_b"], ascending=[True, False], na_position="last").reset_index(drop=True)
 
     st.subheader(f"{len(res)} matches" if len(res) != 1 else "1 match")
     if res.empty:
@@ -641,15 +646,194 @@ def render_screener():
     for _, r in res.head(n_show).iterrows():
         tv_sym = r["symbol"].replace("-", ".")
         exch = TV_EXCHANGE.get(str(r["exchange"]))
-        items.append((f"{exch}:{tv_sym}" if exch else tv_sym, f"{r['symbol']} · {r['name']}"))
+        b = r["bars_since_cross"]
+        if pd.isna(b):
+            fresh = "above since start of data"
+        elif int(b) == 0:
+            fresh = f"crossed on latest candle ({r['cross_time']})"
+        else:
+            fresh = f"crossed {int(b)} candles ago ({r['cross_time']})"
+        items.append((f"{exch}:{tv_sym}" if exch else tv_sym, f"{r['symbol']} · {r['name']} · {fresh}"))
     if len(res) > n_show:
         st.caption(f"Charts for the first {n_show} of {len(res)} matches, in table order.")
     render_wall(items, SCAN_TFS[scan["tf"]]["tv"])  # chart timeframe follows the scan timeframe
 
 
+# ------------------------------------------------------------------ pin bar screener (1H)
+PIN_STORE = 20  # closed candles kept per stock, so the "look back N candles" box needs no rescan
+PIN_TF = "1H"
+
+
+def scan_pinbar(universe: pd.DataFrame, progress_cb=None) -> pd.DataFrame:
+    """One row per stock per recent closed 1H candle, with body / wick sizes. Filtering happens afterwards,
+    so the wick %, look-back and green-only settings can change without downloading again."""
+    cfg = SCAN_TFS[PIN_TF]
+    meta = {str(r["symbol"]).strip().replace(".", "-"): r for _, r in universe.iterrows()}
+    tickers = list(meta)
+    batches = [tickers[i : i + BATCH_SIZE] for i in range(0, len(tickers), BATCH_SIZE)]
+    rows, missing = [], 0
+    for bi, batch in enumerate(batches):
+        try:
+            data = yf.download(
+                tickers=" ".join(batch), period="1mo", interval=cfg["yf_interval"], group_by="ticker",
+                threads=True, progress=False, auto_adjust=False,
+            )
+        except Exception:
+            data = None
+        for t in batch:
+            try:
+                sub = _extract(data, t, len(batch) == 1)
+                if sub is None:
+                    missing += 1
+                    continue
+                sub = strip_forming_candle(sub, cfg["minutes"])
+                sub = sub.dropna(subset=["Open", "High", "Low", "Close"]).tail(PIN_STORE)
+                if len(sub) < 5:
+                    missing += 1
+                    continue
+                m = meta[t]
+                n = len(sub)
+                for k, (ts, c) in enumerate(sub.iterrows()):
+                    o, h, l, cl = float(c["Open"]), float(c["High"]), float(c["Low"]), float(c["Close"])
+                    rows.append({
+                        "symbol": str(m["symbol"]).strip(),
+                        "name": m.get("name", ""),
+                        "exchange": m.get("exchange", ""),
+                        "mcap_b": float(m.get("market_cap_b", float("nan"))),
+                        "bars_ago": n - 1 - k,
+                        "candle_time": ts.tz_convert("Europe/London").strftime("%d %b %H:%M"),
+                        "open": o, "high": h, "low": l, "close": cl,
+                        "body": abs(cl - o),
+                        "lower_wick": min(o, cl) - l,
+                        "upper_wick": h - max(o, cl),
+                    })
+            except Exception:
+                missing += 1
+                continue
+        if progress_cb:
+            progress_cb((bi + 1) / len(batches))
+    df = pd.DataFrame(rows)
+    df.attrs["missing"] = missing
+    return df
+
+
+def render_pinbar():
+    qp = st.query_params
+    list_keys = list(LISTS)
+    cur_list = qp.get("sl", DEFAULT_LIST)
+    cur_list = cur_list if cur_list in LISTS else DEFAULT_LIST
+
+    list_key = st.radio(
+        "Stock list (minimum market cap)", list_keys, index=list_keys.index(cur_list),
+        format_func=lambda k: LISTS[k]["label"], horizontal=True,
+    )
+    st.radio("Timeframe", [PIN_TF], horizontal=True)  # fixed at 1H for this screener
+    wick_pct = float(st.number_input(
+        "Lower wick must be longer than this % of the rest of the candle", min_value=10.0, max_value=1000.0,
+        value=100.0, step=10.0,
+        help="Rest of the candle = high minus the lower of open/close (body + upper wick). "
+             "100 = lower wick longer than the rest of the candle; 200 = at least twice as long.",
+    ))
+    lookback = int(st.number_input("Pin bar within the last N closed candles", 1, PIN_STORE, 1))
+    st.query_params["sl"] = list_key
+
+    if st.button("🔍  Run scan", type="primary", width="stretch"):
+        try:
+            universe, umeta, source = load_universe(LISTS[list_key]["file"])
+        except Exception:
+            st.error(
+                f"Could not load `{GITHUB_DATA_DIR}/{LISTS[list_key]['file']}`. Put the data folder next to app.py, "
+                "or set GITHUB_REPO (and GITHUB_TOKEN for a private repo) in the Streamlit secrets."
+            )
+            return
+        bar = st.progress(0.0, text=f"Scanning {len(universe)} stocks on {PIN_TF}...")
+        df = scan_pinbar(universe, progress_cb=lambda p: bar.progress(p, text=f"Scanning... {int(p * 100)}%"))
+        bar.empty()
+        st.session_state["scan_pin"] = {
+            "list": list_key, "df": df, "n": len(universe), "source": source,
+            "built_at": umeta.get("built_at", ""), "at": datetime.now().strftime("%H:%M:%S"),
+        }
+
+    scan = st.session_state.get("scan_pin")
+    if not scan:
+        st.caption("Pick a list, then press **Run scan**. Finds pin bars (green or red) on closed 1H candles where the "
+                   "lower wick is longer than the rest of the candle. Data: Yahoo Finance via yfinance.")
+        return
+
+    if scan["list"] != list_key:
+        st.warning(f"Showing results for {LISTS[scan['list']]['label']}. Press Run scan to update.")
+    st.caption(
+        f"Scanned {scan['n']} stocks ({LISTS[scan['list']]['label']}, {PIN_TF}) at {scan['at']}. "
+        f"List source: {scan['source']}"
+        + (f", built {scan['built_at'][:10]}" if scan["built_at"] else "")
+        + f". No usable data for {scan['df'].attrs.get('missing', 0)}."
+    )
+
+    df = scan["df"]
+    if df.empty:
+        st.error("No data came back from Yahoo Finance. Try again in a minute.")
+        return
+
+    # Bullish or bearish candle alike: the lower wick must be longer than the rest of the candle, i.e.
+    # lower wick > high - min(open, close)  (high - open for a green candle, high - close for a red one).
+    ratio = wick_pct / 100.0
+    df = df.assign(rest=df["high"] - df[["open", "close"]].min(axis=1))
+    ok = (df["bars_ago"] < lookback) & (df["lower_wick"] > 0) & (df["lower_wick"] > ratio * df["rest"])
+    res = df[ok].copy()
+    # freshest candle first; one row per stock (its freshest pin bar); ties by market cap
+    res = res.sort_values(["bars_ago", "mcap_b"], ascending=[True, False]).drop_duplicates("symbol").reset_index(drop=True)
+    res["wick_pct"] = (res["lower_wick"] / res["rest"].where(res["rest"] > 0) * 100).round(0)
+    res["colour"] = (res["close"] >= res["open"]).map({True: "Green", False: "Red"})
+
+    st.subheader(f"{len(res)} matches" if len(res) != 1 else "1 match")
+    if res.empty:
+        st.info("Nothing matches right now.")
+        return
+
+    view = res[["symbol", "name", "exchange", "mcap_b", "colour", "open", "high", "low", "close", "lower_wick",
+                "rest", "wick_pct", "bars_ago", "candle_time"]].rename(columns={
+        "symbol": "Symbol", "name": "Name", "exchange": "Exchange", "mcap_b": "Mkt cap ($B)", "colour": "Candle",
+        "open": "Open", "high": "High", "low": "Low", "close": "Close", "lower_wick": "Lower wick",
+        "rest": "Rest of candle", "wick_pct": "Wick % of rest", "bars_ago": "Candles ago",
+        "candle_time": "Time (UK)",
+    })
+    for col in ("Open", "High", "Low", "Close", "Lower wick", "Rest of candle"):
+        view[col] = view[col].round(2)
+    st.dataframe(
+        view, hide_index=True, width="stretch",
+        column_config={
+            "Mkt cap ($B)": st.column_config.NumberColumn(format="%.1f"),
+            "Wick % of rest": st.column_config.NumberColumn(format="%d"),
+            "Candles ago": st.column_config.NumberColumn(format="%d"),
+        },
+    )
+    st.caption("Candles ago: 0 = the latest closed 1H candle. Rest of candle = high minus the lower of open/close "
+               "(body + upper wick). Wick % of rest above 100 means the lower wick is the longer part.")
+    st.download_button("Download CSV", view.to_csv(index=False), file_name="pinbar_screen.csv", mime="text/csv")
+
+    st.divider()
+    cA, cB = st.columns([1, 1], vertical_alignment="center")
+    show = cA.toggle("Show charts", value=True)
+    n_show = int(cB.number_input("Max charts", 1, MAX_SCREENER_CHARTS, min(12, MAX_SCREENER_CHARTS)))
+    if not show:
+        return
+    items = []
+    for _, r in res.head(n_show).iterrows():
+        tv_sym = r["symbol"].replace("-", ".")
+        exch = TV_EXCHANGE.get(str(r["exchange"]))
+        b = int(r["bars_ago"])
+        when = "pin bar on latest candle" if b == 0 else f"pin bar {b} candles ago"
+        items.append((f"{exch}:{tv_sym}" if exch else tv_sym, f"{r['symbol']} · {r['name']} · {when} ({r['candle_time']})"))
+    if len(res) > n_show:
+        st.caption(f"Charts for the first {n_show} of {len(res)} matches, freshest first.")
+    render_wall(items, SCAN_TFS[PIN_TF]["tv"])
+
+
 # ------------------------------------------------------------------ main
 if page == SCREENER:
     render_screener()
+elif page == PINBAR:
+    render_pinbar()
 else:
     if not watchlist:
         st.info(f"The {page} page is empty. Tap **Watchlist** above to add charts.")
