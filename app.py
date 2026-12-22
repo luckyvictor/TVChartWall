@@ -458,10 +458,13 @@ def strip_forming_candle(sub: pd.DataFrame, minutes: int) -> pd.DataFrame:
     if idx.tz is None:
         sub = sub.copy()
         sub.index = idx.tz_localize("UTC")
-    start = sub.index[-1].tz_convert("America/New_York")
-    end = min(start + pd.Timedelta(minutes=minutes), start.normalize() + pd.Timedelta(hours=16))
-    if end > pd.Timestamp.now(tz="America/New_York"):
-        return sub.iloc[:-1]
+    now = pd.Timestamp.now(tz="America/New_York")
+    while len(sub):  # a bar counts only once its end time has passed; drop any trailing bar that has not closed
+        start = sub.index[-1].tz_convert("America/New_York")
+        end = min(start + pd.Timedelta(minutes=minutes), start.normalize() + pd.Timedelta(hours=16))
+        if end <= now:
+            break
+        sub = sub.iloc[:-1]
     return sub
 
 
