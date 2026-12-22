@@ -4,7 +4,7 @@ Pages
   Watchlist / Forex : TradingView charts (free embeddable Advanced Chart widget, no API key).
   Screener          : scans a US large-cap list (yfinance data) for EMA10 above EMA90 on 15m or 1H,
                       shows a summary table, then a wall of TradingView charts for the matches.
-  Pin Bar           : same layout, scans closed 1H candles for pin bars (lower wick longer than the rest of the candle).
+  Pin Bar           : same layout, scans closed 1H candles for pin bars (lower wick at least X% of the whole candle).
 
 Pages, watchlists, timeframe and chart height live in the page URL, so bookmark /
 "Add to Home screen" AFTER you have set things up.
@@ -732,10 +732,10 @@ def render_pinbar():
     )
     st.radio("Timeframe", [PIN_TF], horizontal=True)  # fixed at 1H for this screener
     wick_pct = float(st.number_input(
-        "Lower wick must be longer than this % of the rest of the candle", min_value=10.0, max_value=1000.0,
-        value=100.0, step=10.0,
-        help="Rest of the candle = high minus the lower of open/close (body + upper wick). "
-             "100 = lower wick longer than the rest of the candle; 200 = at least twice as long.",
+        "Min lower wick, as % of the entire candle (high to low)", min_value=1.0, max_value=99.0,
+        value=60.0, step=5.0,
+        help="Lower wick = lower of open/close minus the low. 60 = the lower wick is at least 60% of the "
+             "full high-to-low range, so the rest of the candle (body + upper wick) is at most 40%.",
     ))
     lookback = int(st.number_input("Pin bar within the last N closed candles", 1, PIN_STORE, 1))
     st.query_params["sl"] = list_key
@@ -760,7 +760,7 @@ def render_pinbar():
     scan = st.session_state.get("scan_pin")
     if not scan:
         st.caption("Pick a list, then press **Run scan**. Finds pin bars (green or red) on closed 1H candles where the "
-                   "lower wick is longer than the rest of the candle. Data: Yahoo Finance via yfinance.")
+                   "lower wick is at least the chosen % of the whole candle. Data: Yahoo Finance via yfinance.")
         return
 
     if scan["list"] != list_key:
@@ -777,15 +777,14 @@ def render_pinbar():
         st.error("No data came back from Yahoo Finance. Try again in a minute.")
         return
 
-    # Bullish or bearish candle alike: the lower wick must be longer than the rest of the candle, i.e.
-    # lower wick > high - min(open, close)  (high - open for a green candle, high - close for a red one).
+    # Green or red candle alike: the lower wick must be at least wick_pct % of the entire candle (high - low).
     ratio = wick_pct / 100.0
-    df = df.assign(rest=df["high"] - df[["open", "close"]].min(axis=1))
-    ok = (df["bars_ago"] < lookback) & (df["lower_wick"] > 0) & (df["lower_wick"] > ratio * df["rest"])
+    df = df.assign(rng=df["high"] - df["low"])
+    ok = (df["bars_ago"] < lookback) & (df["rng"] > 0) & (df["lower_wick"] >= ratio * df["rng"] - 1e-9)
     res = df[ok].copy()
     # freshest candle first; one row per stock (its freshest pin bar); ties by market cap
     res = res.sort_values(["bars_ago", "mcap_b"], ascending=[True, False]).drop_duplicates("symbol").reset_index(drop=True)
-    res["wick_pct"] = (res["lower_wick"] / res["rest"].where(res["rest"] > 0) * 100).round(0)
+    res["wick_pct"] = (res["lower_wick"] / res["rng"] * 100).round(0)
     res["colour"] = (res["close"] >= res["open"]).map({True: "Green", False: "Red"})
 
     st.subheader(f"{len(res)} matches" if len(res) != 1 else "1 match")
@@ -794,24 +793,24 @@ def render_pinbar():
         return
 
     view = res[["symbol", "name", "exchange", "mcap_b", "colour", "open", "high", "low", "close", "lower_wick",
-                "rest", "wick_pct", "bars_ago", "candle_time"]].rename(columns={
+                "rng", "wick_pct", "bars_ago", "candle_time"]].rename(columns={
         "symbol": "Symbol", "name": "Name", "exchange": "Exchange", "mcap_b": "Mkt cap ($B)", "colour": "Candle",
         "open": "Open", "high": "High", "low": "Low", "close": "Close", "lower_wick": "Lower wick",
-        "rest": "Rest of candle", "wick_pct": "Wick % of rest", "bars_ago": "Candles ago",
+        "rng": "Full range", "wick_pct": "Lower wick %", "bars_ago": "Candles ago",
         "candle_time": "Time (UK)",
     })
-    for col in ("Open", "High", "Low", "Close", "Lower wick", "Rest of candle"):
+    for col in ("Open", "High", "Low", "Close", "Lower wick", "Full range"):
         view[col] = view[col].round(2)
     st.dataframe(
         view, hide_index=True, width="stretch",
         column_config={
             "Mkt cap ($B)": st.column_config.NumberColumn(format="%.1f"),
-            "Wick % of rest": st.column_config.NumberColumn(format="%d"),
+            "Lower wick %": st.column_config.NumberColumn(format="%d"),
             "Candles ago": st.column_config.NumberColumn(format="%d"),
         },
     )
-    st.caption("Candles ago: 0 = the latest closed 1H candle. Rest of candle = high minus the lower of open/close "
-               "(body + upper wick). Wick % of rest above 100 means the lower wick is the longer part.")
+    st.caption("Candles ago: 0 = the latest closed 1H candle. Lower wick % = lower wick divided by the full "
+               "high-to-low range, so 60 means the body and upper wick together are 40%.")
     st.download_button("Download CSV", view.to_csv(index=False), file_name="pinbar_screen.csv", mime="text/csv")
 
     st.divider()
