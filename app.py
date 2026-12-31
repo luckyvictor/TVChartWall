@@ -89,6 +89,9 @@ HEIGHTS = [300, 360, 420, 500, 630, 840, 1050, 1260]  # used by "Fixed" size mod
 DEFAULT_FIXED = 420
 SIZE_MODES = {"Auto": "auto", "1 / screen": "1", "2 / screen": "2", "3 / screen": "3", "Fixed": "fixed"}
 LOCK_MODES = {"Scales": "scales", "Whole chart": "all", "Off": "off"}
+COLUMN_MODES = {"1": 1, "2": 2, "3": 3, "4": 4}  # charts side by side: 1 phone, 2 iPad, 3 MacBook
+# widest the page may grow for each column count
+WALL_MAX_WIDTH = {1: "820px", 2: "1400px", 3: "100%", 4: "100%"}
 BANNER_PX = 104  # sticky banner height, reserved when fitting charts to the screen
 CHART_OVERHEAD_PX = 46  # label + gap that sit with every chart
 MAX_CHARTS = 12
@@ -163,7 +166,12 @@ def read_state():
     lock = qp.get("k", "scales")
     if lock not in LOCK_MODES.values():
         lock = "scales"
-    return page, wl, tf, z, px, lock
+    try:
+        cols = int(qp.get("c", 1))
+    except ValueError:
+        cols = 1
+    cols = cols if cols in COLUMN_MODES.values() else 1
+    return page, wl, tf, z, px, lock, cols
 
 
 def write_state(wl, tf):
@@ -172,7 +180,7 @@ def write_state(wl, tf):
     st.query_params["p"] = page
 
 
-page, watchlist, tf, size_mode, fixed_px, lock = read_state()
+page, watchlist, tf, size_mode, fixed_px, lock, n_cols = read_state()
 
 
 # ------------------------------------------------------------------ dialogs
@@ -250,6 +258,14 @@ def timeframe_dialog(show_tf: bool = True):
         st.caption("Auto fits the charts to your screen: about 2 per screen on a phone held upright, 1 per screen on a "
                    "laptop or a sideways phone.")
 
+    cur_cols = next(k for k, v in COLUMN_MODES.items() if v == n_cols)
+    new_cols = st.segmented_control("Columns", list(COLUMN_MODES), default=cur_cols, selection_mode="single")
+    if new_cols and new_cols != cur_cols:
+        st.query_params["c"] = new_cols
+        st.rerun()
+    st.caption("Charts side by side, filled left to right then row by row. Try 1 on a phone, 2 on an iPad, "
+               "3 on a MacBook. With 2 or more columns, Auto height fits two rows per screen.")
+
     cur_lock = next(k for k, v in LOCK_MODES.items() if v == lock)
     new_lock = st.segmented_control("Touch lock", list(LOCK_MODES), default=cur_lock, selection_mode="single")
     if new_lock and new_lock != cur_lock:
@@ -279,12 +295,16 @@ with st.container(key="banner"):
 
 
 # ------------------------------------------------------------------ charts
-def fluid_css(mode: str) -> str:
+def fluid_css(mode: str, cols: int = 1) -> str:
     """Screen-relative chart height. Streamlit pins each iframe to a pixel height, so override it."""
     if mode == "fixed":
         return ""
     B, O = BANNER_PX, CHART_OVERHEAD_PX
-    if mode == "auto":
+    if mode == "auto" and cols > 1:  # side by side: two rows of charts per screen, either orientation
+        h = f"max(260px, calc((100vh - {B}px) / 2 - {O}px))"
+        hd = f"max(260px, calc((100dvh - {B}px) / 2 - {O}px))"
+        rules = f"{{H}} {{ height: {h}; height: {hd}; }}"
+    elif mode == "auto":
         portrait = "max(300px, 55vh)"
         landscape = f"max(320px, calc(100vh - {B}px - {O}px))"
         portrait_d = "max(300px, 55dvh)"
@@ -390,11 +410,19 @@ def tv_widget(symbol: str, interval: str, lock_mode: str) -> str:
 
 def render_wall(items, interval_code: str):
     """Stack one TradingView chart per (tv_symbol, label) item."""
-    st.markdown(fluid_css(size_mode), unsafe_allow_html=True)
+    st.markdown(
+        f"<style>.block-container {{ max-width: {WALL_MAX_WIDTH[n_cols]} !important; }}</style>" + fluid_css(size_mode, n_cols),
+        unsafe_allow_html=True,
+    )
     first_px = fixed_px if size_mode == "fixed" else 420  # CSS replaces this for the fluid modes
-    for sym, label in items:
-        st.markdown(f'<div class="cw-label">{html.escape(label)}</div>', unsafe_allow_html=True)
-        st.iframe(tv_widget(sym, interval_code, lock), height=first_px)
+    items = list(items)
+    for start in range(0, len(items), n_cols):  # row by row, left to right
+        row = items[start : start + n_cols]
+        slots = [st.container()] if n_cols == 1 else st.columns(n_cols)
+        for slot, (sym, label) in zip(slots, row):
+            with slot:
+                st.markdown(f'<div class="cw-label">{html.escape(label)}</div>', unsafe_allow_html=True)
+                st.iframe(tv_widget(sym, interval_code, lock), height=first_px)
 
 
 # ------------------------------------------------------------------ screener: data
