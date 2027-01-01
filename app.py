@@ -89,6 +89,19 @@ HEIGHTS = [300, 360, 420, 500, 630, 840, 1050, 1260]  # used by "Fixed" size mod
 DEFAULT_FIXED = 420
 SIZE_MODES = {"Auto": "auto", "1 / screen": "1", "2 / screen": "2", "3 / screen": "3", "Fixed": "fixed"}
 LOCK_MODES = {"Scales": "scales", "Whole chart": "all", "Off": "off"}
+EMA_LENGTHS = (90, 200)
+EMA_COLOR = "#39FF14"  # neon lime, stands out on the dark background
+EMA_LINE_WIDTH = 2  # TradingView's default is 1
+_K = "moving average exponential.plot."
+# EMA look, selectable in Layout > "EMA style" (the free widget's override handling is finicky, so each part can be
+# tried on its own). "Default" = TradingView's plain blue line.
+EMA_STYLES = {
+    "Default": {},
+    "Colour": {_K + "color": EMA_COLOR},
+    "Width": {_K + "linewidth": EMA_LINE_WIDTH},
+    "Colour + width": {_K + "color": EMA_COLOR, _K + "linewidth": EMA_LINE_WIDTH},
+    "Colour (rgba)": {_K + "color": "rgba(57, 255, 20, 1)"},
+}
 COLUMN_MODES = {"1": 1, "2": 2, "3": 3, "4": 4}  # charts side by side: 1 phone, 2 iPad, 3 MacBook
 # widest the page may grow for each column count
 WALL_MAX_WIDTH = {1: "820px", 2: "1400px", 3: "100%", 4: "100%"}
@@ -174,7 +187,9 @@ def read_state():
     # EMA 90/200 overlay: on by default for every page; "e=0" in the URL switches it off
     e = qp.get("e")
     emas = e != "0"
-    return page, wl, tf, z, px, lock, cols, emas
+    es = qp.get("es", "Default")
+    es = es if es in EMA_STYLES else "Default"
+    return page, wl, tf, z, px, lock, cols, emas, es
 
 
 def write_state(wl, tf):
@@ -183,7 +198,7 @@ def write_state(wl, tf):
     st.query_params["p"] = page
 
 
-page, watchlist, tf, size_mode, fixed_px, lock, n_cols, show_emas = read_state()
+page, watchlist, tf, size_mode, fixed_px, lock, n_cols, show_emas, ema_style = read_state()
 
 
 # ------------------------------------------------------------------ dialogs
@@ -273,6 +288,13 @@ def timeframe_dialog(show_tf: bool = True):
     if new_emas != show_emas:
         st.query_params["e"] = "1" if new_emas else "0"
         st.rerun()
+    if show_emas:
+        new_style = st.segmented_control("EMA style", list(EMA_STYLES), default=ema_style, selection_mode="single")
+        if new_style and new_style != ema_style:
+            st.query_params["es"] = new_style
+            st.rerun()
+        st.caption("Default = TradingView's plain blue line. Colour = neon lime, Width = thicker line. "
+                   "If the lines disappear with a style, pick another.")
     st.caption("On by default for every page. Applies to all charts.")
 
     cur_lock = next(k for k, v in LOCK_MODES.items() if v == lock)
@@ -338,13 +360,9 @@ def fluid_css(mode: str, cols: int = 1) -> str:
     return f"<style>{css}</style>"
 
 
-EMA_LENGTHS = (90, 200)
-EMA_COLOR = "#39FF14"  # neon lime, stands out on the dark background
-EMA_LINE_WIDTH = 2  # TradingView's default is 1
-EMA_STYLE = True  # set False to draw plain default-styled EMAs if the custom colour/width ever hides the lines
 
 
-def tv_widget(symbol: str, interval: str, lock_mode: str, emas: bool = False) -> str:
+def tv_widget(symbol: str, interval: str, lock_mode: str, emas: bool = False, ema_style: str = "Default") -> str:
     cfg = {
         "autosize": False,  # explicit pixel size, worked out below from the iframe's own size
         "width": "100%",
@@ -370,11 +388,8 @@ def tv_widget(symbol: str, interval: str, lock_mode: str, emas: bool = False) ->
     }
     if emas:  # TradingView's built-in exponential moving average, one instance per length
         cfg["studies"] = [{"id": "MAExp@tv-basicstudies", "inputs": {"length": n}} for n in EMA_LENGTHS]
-        if EMA_STYLE:  # applies to every EMA instance on the chart. (No plottype: the default is already a line,
-            cfg["studies_overrides"] = {  # and a wrong value there can make the line vanish.)
-                "moving average exponential.plot.color": EMA_COLOR,
-                "moving average exponential.plot.linewidth": EMA_LINE_WIDTH,
-            }
+        if EMA_STYLES.get(ema_style):  # applies to every EMA instance on the chart
+            cfg["studies_overrides"] = dict(EMA_STYLES[ema_style])
     payload = json.dumps(cfg).replace("<", "\\u003c")
     # Transparent shields sit on top of the chart so touches never reach the price/time scales.
     shields = {
@@ -444,7 +459,7 @@ def render_wall(items, interval_code: str):
         for slot, (sym, label) in zip(slots, row):
             with slot:
                 st.markdown(f'<div class="cw-label">{html.escape(label)}</div>', unsafe_allow_html=True)
-                st.iframe(tv_widget(sym, interval_code, lock, show_emas), height=first_px)
+                st.iframe(tv_widget(sym, interval_code, lock, show_emas, ema_style), height=first_px)
 
 
 # ------------------------------------------------------------------ screener: data
