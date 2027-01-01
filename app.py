@@ -171,9 +171,9 @@ def read_state():
     except ValueError:
         cols = 1
     cols = cols if cols in COLUMN_MODES.values() else 1
-    # EMA 10/90/200 overlay: on by default for the two screener pages, off for the plain watchlists
+    # EMA 90/200 overlay: on by default for every page; "e=0" in the URL switches it off
     e = qp.get("e")
-    emas = (e == "1") if e in ("0", "1") else page in (SCREENER, PINBAR)
+    emas = e != "0"
     return page, wl, tf, z, px, lock, cols, emas
 
 
@@ -269,12 +269,11 @@ def timeframe_dialog(show_tf: bool = True):
     st.caption("Charts side by side, filled left to right then row by row. Try 1 on a phone, 2 on an iPad, "
                "3 on a MacBook. With 2 or more columns, Auto height fits two rows per screen.")
 
-    new_emas = st.toggle("Show EMA 10 / 90 / 200 on the charts", value=show_emas)
+    new_emas = st.toggle("Show EMA 90 / 200 on the charts", value=show_emas)
     if new_emas != show_emas:
         st.query_params["e"] = "1" if new_emas else "0"
         st.rerun()
-    st.caption("On by default for the Screener and Pin Bar pages, off for Watchlist and Forex. "
-               "Applies to all charts once you change it.")
+    st.caption("On by default for every page. Applies to all charts.")
 
     cur_lock = next(k for k, v in LOCK_MODES.items() if v == lock)
     new_lock = st.segmented_control("Touch lock", list(LOCK_MODES), default=cur_lock, selection_mode="single")
@@ -339,7 +338,9 @@ def fluid_css(mode: str, cols: int = 1) -> str:
     return f"<style>{css}</style>"
 
 
-EMA_LENGTHS = (10, 90, 200)
+EMA_LENGTHS = (90, 200)
+EMA_COLOR = "#39FF14"  # neon lime, stands out on the dark background
+EMA_LINE_WIDTH = 2  # TradingView's default is 1
 
 
 def tv_widget(symbol: str, interval: str, lock_mode: str, emas: bool = False) -> str:
@@ -368,6 +369,11 @@ def tv_widget(symbol: str, interval: str, lock_mode: str, emas: bool = False) ->
     }
     if emas:  # TradingView's built-in exponential moving average, one instance per length
         cfg["studies"] = [{"id": "MAExp@tv-basicstudies", "inputs": {"length": n}} for n in EMA_LENGTHS]
+        cfg["studies_overrides"] = {  # applies to every EMA instance on the chart
+            "moving average exponential.plot.color": EMA_COLOR,
+            "moving average exponential.plot.linewidth": EMA_LINE_WIDTH,
+            "moving average exponential.plot.plottype": "line",
+        }
     payload = json.dumps(cfg).replace("<", "\\u003c")
     # Transparent shields sit on top of the chart so touches never reach the price/time scales.
     shields = {
