@@ -341,7 +341,7 @@ def fluid_css(mode: str, cols: int = 1) -> str:
 EMA_LENGTHS = (90, 200)
 EMA_COLOR = "#39FF14"  # neon lime, stands out on the dark background
 EMA_LINE_WIDTH = 2  # TradingView's default is 1
-EMA_STYLE = False  # set False to draw plain default-styled EMAs if the custom colour/width ever hides the lines
+EMA_STYLE = True  # set False to draw plain default-styled EMAs if the custom colour/width ever hides the lines
 
 
 def tv_widget(symbol: str, interval: str, lock_mode: str, emas: bool = False) -> str:
