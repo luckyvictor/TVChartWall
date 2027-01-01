@@ -171,7 +171,10 @@ def read_state():
     except ValueError:
         cols = 1
     cols = cols if cols in COLUMN_MODES.values() else 1
-    return page, wl, tf, z, px, lock, cols
+    # EMA 10/90/200 overlay: on by default for the two screener pages, off for the plain watchlists
+    e = qp.get("e")
+    emas = (e == "1") if e in ("0", "1") else page in (SCREENER, PINBAR)
+    return page, wl, tf, z, px, lock, cols, emas
 
 
 def write_state(wl, tf):
@@ -180,7 +183,7 @@ def write_state(wl, tf):
     st.query_params["p"] = page
 
 
-page, watchlist, tf, size_mode, fixed_px, lock, n_cols = read_state()
+page, watchlist, tf, size_mode, fixed_px, lock, n_cols, show_emas = read_state()
 
 
 # ------------------------------------------------------------------ dialogs
@@ -266,6 +269,13 @@ def timeframe_dialog(show_tf: bool = True):
     st.caption("Charts side by side, filled left to right then row by row. Try 1 on a phone, 2 on an iPad, "
                "3 on a MacBook. With 2 or more columns, Auto height fits two rows per screen.")
 
+    new_emas = st.toggle("Show EMA 10 / 90 / 200 on the charts", value=show_emas)
+    if new_emas != show_emas:
+        st.query_params["e"] = "1" if new_emas else "0"
+        st.rerun()
+    st.caption("On by default for the Screener and Pin Bar pages, off for Watchlist and Forex. "
+               "Applies to all charts once you change it.")
+
     cur_lock = next(k for k, v in LOCK_MODES.items() if v == lock)
     new_lock = st.segmented_control("Touch lock", list(LOCK_MODES), default=cur_lock, selection_mode="single")
     if new_lock and new_lock != cur_lock:
@@ -329,7 +339,10 @@ def fluid_css(mode: str, cols: int = 1) -> str:
     return f"<style>{css}</style>"
 
 
-def tv_widget(symbol: str, interval: str, lock_mode: str) -> str:
+EMA_LENGTHS = (10, 90, 200)
+
+
+def tv_widget(symbol: str, interval: str, lock_mode: str, emas: bool = False) -> str:
     cfg = {
         "autosize": False,  # explicit pixel size, worked out below from the iframe's own size
         "width": "100%",
@@ -353,6 +366,8 @@ def tv_widget(symbol: str, interval: str, lock_mode: str) -> str:
         "hotlist": False,
         "support_host": "https://www.tradingview.com",
     }
+    if emas:  # TradingView's built-in exponential moving average, one instance per length
+        cfg["studies"] = [{"id": "MAExp@tv-basicstudies", "inputs": {"length": n}} for n in EMA_LENGTHS]
     payload = json.dumps(cfg).replace("<", "\\u003c")
     # Transparent shields sit on top of the chart so touches never reach the price/time scales.
     shields = {
@@ -422,7 +437,7 @@ def render_wall(items, interval_code: str):
         for slot, (sym, label) in zip(slots, row):
             with slot:
                 st.markdown(f'<div class="cw-label">{html.escape(label)}</div>', unsafe_allow_html=True)
-                st.iframe(tv_widget(sym, interval_code, lock), height=first_px)
+                st.iframe(tv_widget(sym, interval_code, lock, show_emas), height=first_px)
 
 
 # ------------------------------------------------------------------ screener: data
